@@ -183,10 +183,14 @@ static int drawTilePngLine(PNGDRAW *draw) {
     return 1;
 }
 
-// Dumps what the tile actually is when the decoder rejects it: a complete PNG
+// The boot screen is the only diagnostic most users see, so the decode failure
+// detail goes there as well as to the serial log.
+static char tileDecodeErrorDetail[48] = {};
+
+// Reports what the tile actually is when the decoder rejects it: a complete PNG
 // that fails to inflate points at the decoder, a body without a trailing IEND
 // points at the transfer.
-static void logTileDecodeFailure(
+static void describeTileDecodeFailure(
     int result,
     const uint8_t *pngData,
     size_t pngSize,
@@ -214,6 +218,18 @@ static void logTileDecodeFailure(
         colorType = pngData[25];
         interlace = pngData[28];
     }
+    snprintf(
+        tileDecodeErrorDetail,
+        sizeof(tileDecodeErrorDetail),
+        "PNG DECODE C%d SIG%d END%d %uX%u D%u T%u",
+        result,
+        hasSignature ? 1 : 0,
+        hasEnd ? 1 : 0,
+        width,
+        height,
+        depth,
+        colorType
+    );
     RADAR_LOGE(
         "[map] tile PNG decode failed code=%d z=%d x=%d y=%d bytes=%u "
         "sig=%d iend=%d ihdr=%ux%u depth=%u color=%u interlace=%u "
@@ -238,6 +254,8 @@ static void logTileDecodeFailure(
 }
 
 static bool decodeTilePng(
+    PNG *decoder,
+    uint16_t *line,
     uint8_t *pngData,
     size_t pngSize,
     uint16_t *strip,
@@ -247,23 +265,6 @@ static bool decodeTilePng(
     int tileX,
     int tileY
 ) {
-    void *decoderStorage = heap_caps_calloc(
-        1,
-        sizeof(PNG),
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
-    );
-    auto *line = static_cast<uint16_t *>(heap_caps_malloc(
-        MAP_TILE_SIZE * sizeof(uint16_t),
-        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
-    ));
-    if (decoderStorage == nullptr || line == nullptr) {
-        RADAR_LOGE("[map] tile decoder allocation failed\n");
-        if (line != nullptr) heap_caps_free(line);
-        if (decoderStorage != nullptr) heap_caps_free(decoderStorage);
-        return false;
-    }
-
-    auto *decoder = new (decoderStorage) PNG();
     TileDecodeContext context;
     context.decoder = decoder;
     context.strip = strip;
@@ -283,12 +284,9 @@ static bool decodeTilePng(
         result = PNG_INVALID_FILE;
     }
     decoder->close();
-    decoder->~PNG();
-    heap_caps_free(line);
-    heap_caps_free(decoderStorage);
 
     if (result != PNG_SUCCESS) {
-        logTileDecodeFailure(
+        describeTileDecodeFailure(
             result, pngData, pngSize, zoom, tileX, tileY, stripWidth, destinationX
         );
         return false;
@@ -300,6 +298,8 @@ static bool downloadTile(
     WiFiClientSecure &client,
     HTTPClient &http,
     const MapGeometry &geometry,
+    PNG *decoder,
+    uint16_t *line,
     int64_t unwrappedTileX,
     int tileY,
     const String &apiKey,
@@ -363,6 +363,8 @@ static bool downloadTile(
     uint32_t startedMs = millis();
     emitProgress(progress, LoadPhase::Decode, callback, callbackContext);
     bool decoded = decodeTilePng(
+        decoder,
+        line,
         pngData,
         pngSize,
         strip,
@@ -375,7 +377,13 @@ static bool downloadTile(
     heap_caps_free(pngData);
     progress.decodeMs += millis() - startedMs;
     if (!decoded) {
-        emitProgress(progress, LoadPhase::Error, callback, callbackContext, "PNG DECODE FAILED");
+        emitProgress(
+            progress,
+            LoadPhase::Error,
+            callback,
+            callbackContext,
+            tileDecodeErrorDetail[0] != '\0' ? tileDecodeErrorDetail : "PNG DECODE FAILED"
+        );
         return false;
     }
     return true;
@@ -565,9 +573,33 @@ bool Background::fetchStadia(
         static_cast<size_t>(_width) * sizeof(BilinearSample),
         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
     ));
-    if (strip == nullptr || previousLine == nullptr || sourceX == nullptr) {
-        RADAR_LOGE("[map] XYZ working buffer allocation failed strip=%u\n",
-                   static_cast<unsigned>(stripPixels * sizeof(uint16_t)));
+    // One decoder for the whole view. Allocating it per tile took ~45 KB out of
+    // the PSRAM the strip has just about exhausted, which failed partway through
+    // every view. Internal DRAM is preferred for the same reason, with PSRAM as
+    // the fallback for boards where the internal heap is the tighter one.
+    void *decoderStorage = heap_caps_calloc(
+        1, sizeof(PNG), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (decoderStorage == nullptr) {
+        decoderStorage = heap_caps_calloc(
+            1, sizeof(PNG), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    auto *line = static_cast<uint16_t *>(heap_caps_malloc(
+        MAP_TILE_SIZE * sizeof(uint16_t),
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
+    ));
+    if (strip == nullptr || previousLine == nullptr || sourceX == nullptr ||
+        decoderStorage == nullptr || line == nullptr) {
+        RADAR_LOGE(
+            "[map] XYZ working buffer allocation failed strip=%u decoder=%u "
+            "free_psram=%u largest_psram=%u free_heap=%u largest_heap=%u\n",
+            static_cast<unsigned>(stripPixels * sizeof(uint16_t)),
+            static_cast<unsigned>(sizeof(PNG)),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
+        if (line != nullptr) heap_caps_free(line);
+        if (decoderStorage != nullptr) heap_caps_free(decoderStorage);
         if (sourceX != nullptr) heap_caps_free(sourceX);
         if (previousLine != nullptr) heap_caps_free(previousLine);
         if (strip != nullptr) heap_caps_free(strip);
@@ -580,6 +612,8 @@ bool Background::fetchStadia(
         );
         return false;
     }
+
+    auto *decoder = new (decoderStorage) PNG();
 
     int64_t stripOriginX = geometry.stripOriginX;
     bool samplesValid = true;
@@ -602,6 +636,9 @@ bool Background::fetchStadia(
     }
     if (!samplesValid) {
         RADAR_LOGE("[map] horizontal XYZ samples exceed strip\n");
+        decoder->~PNG();
+        heap_caps_free(line);
+        heap_caps_free(decoderStorage);
         heap_caps_free(sourceX);
         heap_caps_free(previousLine);
         heap_caps_free(strip);
@@ -647,6 +684,8 @@ bool Background::fetchStadia(
                 client,
                 http,
                 geometry,
+                decoder,
+                line,
                 geometry.tileMinX + tileColumn,
                 tileY,
                 apiKey,
@@ -683,6 +722,9 @@ bool Background::fetchStadia(
         );
     }
 
+    decoder->~PNG();
+    heap_caps_free(line);
+    heap_caps_free(decoderStorage);
     heap_caps_free(sourceX);
     heap_caps_free(previousLine);
     heap_caps_free(strip);
