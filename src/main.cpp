@@ -44,6 +44,21 @@
 #ifndef DEFAULT_STADIA_API_KEY
 #define DEFAULT_STADIA_API_KEY ""
 #endif
+#ifndef DEFAULT_MQTT_ENABLED
+#define DEFAULT_MQTT_ENABLED 0
+#endif
+#ifndef DEFAULT_MQTT_HOST
+#define DEFAULT_MQTT_HOST ""
+#endif
+#ifndef DEFAULT_MQTT_PORT
+#define DEFAULT_MQTT_PORT 1883
+#endif
+#ifndef DEFAULT_MQTT_USER
+#define DEFAULT_MQTT_USER ""
+#endif
+#ifndef DEFAULT_MQTT_PASSWORD
+#define DEFAULT_MQTT_PASSWORD ""
+#endif
 
 enum class MapProvider : uint8_t {
     None = 0,
@@ -172,11 +187,11 @@ struct AppConfig {
     String stadiaApiKey = DEFAULT_STADIA_API_KEY;
     uint8_t mapBrightness = MAP_BRIGHTNESS_DEFAULT;
     uint8_t screenBrightness = SCREEN_BRIGHTNESS_DEFAULT;
-    bool mqttEnabled = false;
-    String mqttHost;
-    uint16_t mqttPort = 1883;
-    String mqttUser;
-    String mqttPass;
+    bool mqttEnabled = DEFAULT_MQTT_ENABLED != 0;
+    String mqttHost = DEFAULT_MQTT_HOST;
+    uint16_t mqttPort = DEFAULT_MQTT_PORT;
+    String mqttUser = DEFAULT_MQTT_USER;
+    String mqttPass = DEFAULT_MQTT_PASSWORD;
     bool configured = false;
 };
 
@@ -1331,11 +1346,11 @@ static void loadConfig() {
         static_cast<int>(SCREEN_BRIGHTNESS_MIN),
         std::min(100, static_cast<int>(prefs.getUChar("scrBright", SCREEN_BRIGHTNESS_DEFAULT)))
     ));
-    config.mqttEnabled = prefs.getBool("mqttEn", false);
-    config.mqttHost = prefs.getString("mqttHost", "");
-    config.mqttPort = prefs.getUShort("mqttPort", 1883);
-    config.mqttUser = prefs.getString("mqttUser", "");
-    config.mqttPass = prefs.getString("mqttPass", "");
+    config.mqttEnabled = prefs.getBool("mqttEn", DEFAULT_MQTT_ENABLED != 0);
+    config.mqttHost = prefs.getString("mqttHost", DEFAULT_MQTT_HOST);
+    config.mqttPort = prefs.getUShort("mqttPort", DEFAULT_MQTT_PORT);
+    config.mqttUser = prefs.getString("mqttUser", DEFAULT_MQTT_USER);
+    config.mqttPass = prefs.getString("mqttPass", DEFAULT_MQTT_PASSWORD);
     config.configured = prefs.getBool("configured", config.ssid.length() > 0);
     rangeIndex = std::min<size_t>(prefs.getUChar("range", 1), RANGE_COUNT - 1);
 }

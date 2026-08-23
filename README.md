@@ -382,6 +382,23 @@ Do not commit API keys. Public builds should keep the default
 device setup page and are stored in NVS. If the key is empty or a map request
 fails, the radar continues on its normal plain background.
 
+Optional Home Assistant defaults, so a fresh board joins the broker without a
+visit to the setup page:
+
+```sh
+DEFAULT_MQTT_HOST="homeassistant.local" \
+DEFAULT_MQTT_USER="radar" \
+DEFAULT_MQTT_PASSWORD="YourBrokerPassword" \
+bash build_arduino_highperf.sh
+```
+
+Setting a host enables MQTT on its own; `DEFAULT_MQTT_PORT` defaults to `1883`
+and `DEFAULT_MQTT_ENABLED=0` compiles the settings in while leaving publishing
+off. Broker passwords are as sensitive as API keys: they end up in the binary
+and in your shell history, so keep them out of commits and out of public
+builds. Anything saved from the setup page afterwards lives in NVS and takes
+precedence over these defaults.
+
 When Stadia is enabled, boot downloads and assembles the 256x256 XYZ tiles
 needed for each of the four range presets. The rendered views remain in PSRAM
 until restart. They are refreshed only on the next boot, including after
