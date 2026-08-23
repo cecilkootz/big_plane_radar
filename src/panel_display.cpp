@@ -541,6 +541,10 @@ bool Canvas::readBatteryAdcCounts(uint16_t *counts) {
     return read7BRegisterWord(0x06, *counts);
 }
 
+bool Canvas::supportsBacklightBrightness() const {
+    return _model == Model::TouchLcd7B;
+}
+
 bool Canvas::setBacklightBrightnessPercent(uint8_t percent) {
     if (_model != Model::TouchLcd7B) {
         return false;

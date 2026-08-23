@@ -11,8 +11,9 @@ namespace HaMqtt {
 
 enum class Command : uint8_t {
     Range,
-    MapBrightness,
+    ScreenBrightness,
     Display,
+    Restart,
 };
 
 using CommandHandler = void (*)(Command command, const char *value);

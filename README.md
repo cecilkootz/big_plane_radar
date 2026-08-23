@@ -164,7 +164,7 @@ appears as `/dev/ttyACM*` or `/dev/ttyUSB*`; the user may need access to the
   detection and resolution-aware layout;
 - first-boot setup portal: `PlaneRadar-Setup`;
 - saved Wi-Fi, radar center, units, airport overlay, aircraft symbol style,
-  aircraft label, map brightness, and range settings in NVS;
+  aircraft label, map brightness, screen brightness, and range settings in NVS;
 - automatic selection of the nearest one to three medium/large airports and all
   their physical runways;
 - ADS-B data from `https://opendata.adsb.fi/api/v3/`;
@@ -177,6 +177,8 @@ appears as `/dev/ttyACM*` or `/dev/ttyUSB*`; the user may need access to the
 - optional Stadia Maps `Alidade Smooth Dark` raster-tile background using the
   Free plan, with a complete no-map fallback;
 - configurable map brightness from 20% to 100%;
+- configurable screen brightness from 10% to 100% on the 7B, capped at 60% while
+  the board runs on battery;
 - all four map ranges are downloaded once during boot and cached in PSRAM, so
   changing radar range performs no additional Stadia request;
 - downloaded maps are bilinearly downsampled to the display for smoother roads
@@ -200,7 +202,7 @@ appears as `/dev/ttyACM*` or `/dev/ttyUSB*`; the user may need access to the
 - boot setup window: hold the screen during startup to force the setup portal;
 - screenshot endpoint: `/screenshot` and `/screenshot.bmp`;
 - optional Home Assistant integration over MQTT: discovery-published aircraft
-  sensors plus range, map brightness, and display power controls;
+  sensors plus range, screen brightness, display power, and restart controls;
 - conservative RGB LCD settings for this panel: `13 MHz` PCLK and `800 * 10`
   RGB bounce buffer.
 
@@ -216,12 +218,15 @@ The `Big Plane Radar` device provides:
 - sensors: aircraft count, nearest aircraft callsign with hex, type, speed,
   and vertical-rate attributes, nearest distance, nearest altitude, Wi-Fi
   RSSI, and IP address;
-- controls: radar range preset, map brightness, and display on/off.
+- controls: radar range preset, screen brightness, display on/off, and a
+  restart button.
 
-Aircraft sensors update with every ADS-B refresh, about every 5 seconds.
-Changing the map brightness re-downloads the four cached map views, so the
-map background may disappear for a few seconds while it reloads. Touching a
-switched-off display turns it back on without triggering the touched control.
+Aircraft sensors update with every ADS-B refresh, about every 5 seconds. The
+screen brightness slider dims the backlight and only appears on the 7B, the
+only model whose board controller supports dimming; on battery the backlight
+stays capped at 60% regardless of the slider. Touching a switched-off display
+turns it back on without triggering the touched control. The restart button
+reboots the board and is ignored during the first 15 seconds of uptime.
 
 Without MQTT, a `generic` camera entity pointed at
 `http://plane-radar.local/screenshot.bmp` still provides a live dashboard
@@ -438,8 +443,8 @@ Use the merged binary for browser flashing.
 The setup page is available at `http://192.168.4.1` while connected to
 `PlaneRadar-Setup`, or at `http://plane-radar.local` after the board joins your
 normal Wi-Fi. It controls the radar center, units, airport/runway selection,
-aircraft symbol style, label fields, map brightness, map background, and the
-Home Assistant MQTT connection.
+aircraft symbol style, label fields, map brightness, map background, screen
+brightness, and the Home Assistant MQTT connection.
 
 `Use browser location` fills the coordinate fields using the browser's precise
 location. Browsers allow geolocation only from a secure context, while the ESP

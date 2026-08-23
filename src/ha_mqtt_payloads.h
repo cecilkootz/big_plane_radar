@@ -21,6 +21,7 @@ constexpr const char *STATUS_SUFFIX = "status";
 constexpr const char *RANGE_COMMAND_SUFFIX = "cmd/range";
 constexpr const char *BRIGHTNESS_COMMAND_SUFFIX = "cmd/brightness";
 constexpr const char *DISPLAY_COMMAND_SUFFIX = "cmd/display";
+constexpr const char *RESTART_COMMAND_SUFFIX = "cmd/restart";
 
 struct Identity {
     char deviceId[24] = {};   // plane_radar_a1b2c3, unique_id prefix
@@ -32,12 +33,13 @@ struct DeviceMeta {
     const char *model = "";
     const char *configurationUrl = nullptr;
     bool hasBatteryTelemetry = false;
+    bool hasBacklightBrightness = false;
 };
 
 struct EntityLimits {
     const char *const *rangeOptions = nullptr;
     size_t rangeOptionCount = 0;
-    uint8_t brightnessMin = 20;
+    uint8_t brightnessMin = 10;
     uint8_t brightnessMax = 100;
     uint8_t brightnessStep = 5;
 };
@@ -60,7 +62,7 @@ struct StatusSummary {
     char ip[16] = {};
     uint32_t uptimeS = 0;
     const char *rangeLabel = "";
-    uint8_t mapBrightness = 100;
+    uint8_t screenBrightness = 100;
     bool displayOn = true;
     int batteryPercent = -1;  // < 0: no battery reading yet (or unsupported)
     bool onBattery = false;
@@ -123,7 +125,7 @@ inline void buildStatusJson(const StatusSummary &status, JsonDocument &doc) {
     doc["ip"] = status.ip;
     doc["uptime_s"] = status.uptimeS;
     doc["range"] = status.rangeLabel;
-    doc["map_brightness"] = status.mapBrightness;
+    doc["screen_brightness"] = status.screenBrightness;
     doc["display"] = status.displayOn ? "ON" : "OFF";
     if (status.batteryPercent >= 0) {
         doc["battery_percent"] = status.batteryPercent;
@@ -138,6 +140,7 @@ struct DiscoveryEntityDef {
     const char *component;
     const char *key;
     bool requiresBatteryTelemetry = false;
+    bool requiresBacklightBrightness = false;
 };
 
 inline constexpr DiscoveryEntityDef DISCOVERY_ENTITIES[] = {
@@ -148,13 +151,36 @@ inline constexpr DiscoveryEntityDef DISCOVERY_ENTITIES[] = {
     {"sensor", "wifi_rssi"},
     {"sensor", "ip_address"},
     {"select", "radar_range"},
-    {"number", "map_brightness"},
+    {"number", "screen_brightness", false, true},
     {"switch", "display"},
     {"sensor", "battery", true},
     {"binary_sensor", "on_battery", true},
+    {"button", "restart"},
 };
 inline constexpr size_t DISCOVERY_ENTITY_COUNT =
     sizeof(DISCOVERY_ENTITIES) / sizeof(DISCOVERY_ENTITIES[0]);
+
+// Entities from earlier firmware versions. An empty retained payload on a
+// discovery topic deletes the entity, so an upgrade does not leave an
+// orphaned control behind in Home Assistant.
+inline constexpr DiscoveryEntityDef RETIRED_DISCOVERY_ENTITIES[] = {
+    {"number", "map_brightness"},
+};
+inline constexpr size_t RETIRED_DISCOVERY_ENTITY_COUNT =
+    sizeof(RETIRED_DISCOVERY_ENTITIES) / sizeof(RETIRED_DISCOVERY_ENTITIES[0]);
+
+inline bool buildRetiredDiscoveryTopic(
+    const Identity &identity,
+    size_t index,
+    char *topicOut,
+    size_t topicOutLen
+) {
+    if (index >= RETIRED_DISCOVERY_ENTITY_COUNT) return false;
+    const DiscoveryEntityDef &def = RETIRED_DISCOVERY_ENTITIES[index];
+    snprintf(topicOut, topicOutLen, "homeassistant/%s/%s/%s/config",
+             def.component, identity.deviceId, def.key);
+    return true;
+}
 
 inline bool buildDiscovery(
     const Identity &identity,
@@ -168,6 +194,7 @@ inline bool buildDiscovery(
     if (index >= DISCOVERY_ENTITY_COUNT) return false;
     const DiscoveryEntityDef &def = DISCOVERY_ENTITIES[index];
     if (def.requiresBatteryTelemetry && !meta.hasBatteryTelemetry) return false;
+    if (def.requiresBacklightBrightness && !meta.hasBacklightBrightness) return false;
     snprintf(topicOut, topicOutLen, "homeassistant/%s/%s/%s/config",
              def.component, identity.deviceId, def.key);
 
@@ -261,9 +288,9 @@ inline bool buildDiscovery(
         break;
     }
     case 7:
-        doc["name"] = "Map brightness";
+        doc["name"] = "Screen brightness";
         doc["state_topic"] = statusTopic;
-        doc["value_template"] = "{{ value_json.map_brightness }}";
+        doc["value_template"] = "{{ value_json.screen_brightness }}";
         joinTopic(identity, BRIGHTNESS_COMMAND_SUFFIX, buffer, sizeof(buffer));
         doc["command_topic"] = buffer;
         doc["min"] = limits.brightnessMin;
@@ -300,6 +327,15 @@ inline bool buildDiscovery(
         doc["payload_off"] = "OFF";
         doc["entity_category"] = "diagnostic";
         doc["icon"] = "mdi:power-plug-off";
+        break;
+    case 11:
+        // A button has no state of its own; HA only needs the command topic.
+        doc["name"] = "Restart";
+        joinTopic(identity, RESTART_COMMAND_SUFFIX, buffer, sizeof(buffer));
+        doc["command_topic"] = buffer;
+        doc["payload_press"] = "PRESS";
+        doc["device_class"] = "restart";
+        doc["entity_category"] = "config";
         break;
     default:
         return false;

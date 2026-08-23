@@ -28,6 +28,7 @@ char statusTopic[HaMqttPayloads::TOPIC_MAX];
 char rangeCommandTopic[HaMqttPayloads::TOPIC_MAX];
 char brightnessCommandTopic[HaMqttPayloads::TOPIC_MAX];
 char displayCommandTopic[HaMqttPayloads::TOPIC_MAX];
+char restartCommandTopic[HaMqttPayloads::TOPIC_MAX];
 
 bool topicMatches(const esp_mqtt_event_handle_t event, const char *topic) {
     size_t len = strlen(topic);
@@ -50,6 +51,13 @@ void publishDiscovery() {
         size_t len = serializeJson(doc, payload, sizeof(payload));
         esp_mqtt_client_publish(client, topic, payload, len, 1, true);
     }
+    for (size_t i = 0; i < HaMqttPayloads::RETIRED_DISCOVERY_ENTITY_COUNT; i++) {
+        if (!HaMqttPayloads::buildRetiredDiscoveryTopic(
+                identity, i, topic, sizeof(topic))) {
+            continue;
+        }
+        esp_mqtt_client_publish(client, topic, "", 0, 1, true);
+    }
 }
 
 void onMqttEvent(void *, esp_event_base_t, int32_t eventId, void *eventData) {
@@ -62,6 +70,7 @@ void onMqttEvent(void *, esp_event_base_t, int32_t eventId, void *eventData) {
         esp_mqtt_client_subscribe(client, rangeCommandTopic, 1);
         esp_mqtt_client_subscribe(client, brightnessCommandTopic, 1);
         esp_mqtt_client_subscribe(client, displayCommandTopic, 1);
+        esp_mqtt_client_subscribe(client, restartCommandTopic, 1);
         statusRequested = true;
         RADAR_LOGI("[mqtt] connected, discovery published\n");
         break;
@@ -81,9 +90,11 @@ void onMqttEvent(void *, esp_event_base_t, int32_t eventId, void *eventData) {
         if (topicMatches(event, rangeCommandTopic)) {
             commandHandler(Command::Range, value);
         } else if (topicMatches(event, brightnessCommandTopic)) {
-            commandHandler(Command::MapBrightness, value);
+            commandHandler(Command::ScreenBrightness, value);
         } else if (topicMatches(event, displayCommandTopic)) {
             commandHandler(Command::Display, value);
+        } else if (topicMatches(event, restartCommandTopic)) {
+            commandHandler(Command::Restart, value);
         }
         break;
     }
@@ -126,6 +137,9 @@ void configure(
     HaMqttPayloads::joinTopic(
         identity, HaMqttPayloads::DISPLAY_COMMAND_SUFFIX,
         displayCommandTopic, sizeof(displayCommandTopic));
+    HaMqttPayloads::joinTopic(
+        identity, HaMqttPayloads::RESTART_COMMAND_SUFFIX,
+        restartCommandTopic, sizeof(restartCommandTopic));
 }
 
 void ensureStarted() {

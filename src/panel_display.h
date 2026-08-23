@@ -72,6 +72,9 @@ public:
     uint32_t pixelClockHz() const;
     bool supportsBatteryTelemetry() const;
     bool readBatteryAdcCounts(uint16_t *counts);
+    // Only the 7B's board controller exposes a PWM duty register; the 7 can
+    // switch its backlight but not dim it.
+    bool supportsBacklightBrightness() const;
     bool setBacklightBrightnessPercent(uint8_t percent);
     int getRotation() const { return 0; }
     void startWrite() {}

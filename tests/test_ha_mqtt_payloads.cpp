@@ -26,7 +26,7 @@ static EntityLimits makeTestLimits() {
     EntityLimits limits;
     limits.rangeOptions = kRangeOptions;
     limits.rangeOptionCount = 4;
-    limits.brightnessMin = 20;
+    limits.brightnessMin = 10;
     limits.brightnessMax = 100;
     limits.brightnessStep = 5;
     return limits;
@@ -97,7 +97,7 @@ static void testStatusJson() {
     strcpy(status.ip, "192.168.1.23");
     status.uptimeS = 3600;
     status.rangeLabel = "10km";
-    status.mapBrightness = 80;
+    status.screenBrightness = 80;
     status.displayOn = false;
     status.batteryPercent = 65;
     status.onBattery = true;
@@ -108,7 +108,7 @@ static void testStatusJson() {
     CHECK(strcmp(doc["ip"].as<const char *>(), "192.168.1.23") == 0);
     CHECK(doc["uptime_s"].as<uint32_t>() == 3600);
     CHECK(strcmp(doc["range"].as<const char *>(), "10km") == 0);
-    CHECK(doc["map_brightness"].as<int>() == 80);
+    CHECK(doc["screen_brightness"].as<int>() == 80);
     CHECK(strcmp(doc["display"].as<const char *>(), "OFF") == 0);
     CHECK(doc["battery_percent"].as<int>() == 65);
     CHECK(strcmp(doc["on_battery"].as<const char *>(), "ON") == 0);
@@ -132,6 +132,7 @@ static void testDiscoveryCommonFields() {
     meta.model = "ESP32-S3-Touch-LCD-7B";
     meta.configurationUrl = "http://plane-radar.local/";
     meta.hasBatteryTelemetry = true;
+    meta.hasBacklightBrightness = true;
     EntityLimits limits = makeTestLimits();
 
     for (size_t i = 0; i < DISCOVERY_ENTITY_COUNT; i++) {
@@ -155,7 +156,8 @@ static void testDiscoveryCommonFields() {
         CHECK(strcmp(doc["device"]["model"].as<const char *>(),
                      "ESP32-S3-Touch-LCD-7B") == 0);
         CHECK(!doc["origin"]["name"].isNull());
-        CHECK(!doc["state_topic"].isNull());
+        // A button is stateless; everything else reports through a state topic.
+        CHECK(!doc["state_topic"].isNull() || !doc["command_topic"].isNull());
 
         // Discovery payloads must fit the transport's serialization buffer.
         char payload[1280];
@@ -172,7 +174,8 @@ static void testDiscoveryCommonFields() {
 static void testDiscoveryControls() {
     Identity identity = makeTestIdentity();
     DeviceMeta meta;
-    meta.model = "ESP32-S3-Touch-LCD-7";
+    meta.model = "ESP32-S3-Touch-LCD-7B";
+    meta.hasBacklightBrightness = true;
     EntityLimits limits = makeTestLimits();
 
     JsonDocument select;
@@ -185,9 +188,14 @@ static void testDiscoveryControls() {
 
     JsonDocument number;
     CHECK(buildDiscovery(identity, meta, limits, 7, topic, sizeof(topic), number));
+    CHECK(strcmp(topic,
+                 "homeassistant/number/plane_radar_a1b2c3/screen_brightness/config") == 0);
     CHECK(strcmp(number["command_topic"].as<const char *>(),
                  "plane-radar/a1b2c3/cmd/brightness") == 0);
-    CHECK(number["min"].as<int>() == 20);
+    // The slider state must match what buildStatusJson publishes.
+    CHECK(strcmp(number["value_template"].as<const char *>(),
+                 "{{ value_json.screen_brightness }}") == 0);
+    CHECK(number["min"].as<int>() == 10);
     CHECK(number["max"].as<int>() == 100);
     CHECK(number["step"].as<int>() == 5);
 
@@ -200,6 +208,16 @@ static void testDiscoveryControls() {
     // The switch state template must match what buildStatusJson publishes.
     CHECK(strcmp(sw["value_template"].as<const char *>(),
                  "{{ value_json.display }}") == 0);
+
+    JsonDocument button;
+    CHECK(buildDiscovery(identity, meta, limits, 11, topic, sizeof(topic), button));
+    CHECK(strcmp(topic,
+                 "homeassistant/button/plane_radar_a1b2c3/restart/config") == 0);
+    CHECK(strcmp(button["command_topic"].as<const char *>(),
+                 "plane-radar/a1b2c3/cmd/restart") == 0);
+    CHECK(strcmp(button["payload_press"].as<const char *>(), "PRESS") == 0);
+    CHECK(strcmp(button["device_class"].as<const char *>(), "restart") == 0);
+    CHECK(button["state_topic"].isNull());
 }
 
 static void testDiscoveryBattery() {
@@ -232,9 +250,9 @@ static void testDiscoveryBattery() {
     CHECK(strcmp(onBattery["entity_category"].as<const char *>(), "diagnostic") == 0);
 }
 
-// LCD-7 has no battery telemetry: battery entities must not be discovered,
-// while every other entity still is.
-static void testDiscoveryBatteryGating() {
+// LCD-7 has neither battery telemetry nor a dimmable backlight: those entities
+// must not be discovered, while every other entity still is.
+static void testDiscoveryCapabilityGating() {
     Identity identity = makeTestIdentity();
     DeviceMeta meta;
     meta.model = "ESP32-S3-Touch-LCD-7";
@@ -244,10 +262,32 @@ static void testDiscoveryBatteryGating() {
         JsonDocument doc;
         char topic[TOPIC_MAX];
         bool built = buildDiscovery(identity, meta, limits, i, topic, sizeof(topic), doc);
-        CHECK(built == !DISCOVERY_ENTITIES[i].requiresBatteryTelemetry);
+        CHECK(built == !(DISCOVERY_ENTITIES[i].requiresBatteryTelemetry ||
+                         DISCOVERY_ENTITIES[i].requiresBacklightBrightness));
     }
+    CHECK(DISCOVERY_ENTITIES[7].requiresBacklightBrightness);
     CHECK(DISCOVERY_ENTITIES[9].requiresBatteryTelemetry);
     CHECK(DISCOVERY_ENTITIES[10].requiresBatteryTelemetry);
+}
+
+// Retired entities are deleted by publishing an empty payload to the very
+// topic the old firmware created.
+static void testRetiredDiscoveryTopics() {
+    Identity identity = makeTestIdentity();
+    char topic[TOPIC_MAX];
+    CHECK(buildRetiredDiscoveryTopic(identity, 0, topic, sizeof(topic)));
+    CHECK(strcmp(topic,
+                 "homeassistant/number/plane_radar_a1b2c3/map_brightness/config") == 0);
+    CHECK(!buildRetiredDiscoveryTopic(
+        identity, RETIRED_DISCOVERY_ENTITY_COUNT, topic, sizeof(topic)));
+
+    // A retired key must never collide with a live one.
+    for (size_t i = 0; i < RETIRED_DISCOVERY_ENTITY_COUNT; i++) {
+        for (size_t j = 0; j < DISCOVERY_ENTITY_COUNT; j++) {
+            CHECK(strcmp(RETIRED_DISCOVERY_ENTITIES[i].key,
+                         DISCOVERY_ENTITIES[j].key) != 0);
+        }
+    }
 }
 
 int main() {
@@ -259,7 +299,8 @@ int main() {
     testDiscoveryCommonFields();
     testDiscoveryControls();
     testDiscoveryBattery();
-    testDiscoveryBatteryGating();
+    testDiscoveryCapabilityGating();
+    testRetiredDiscoveryTopics();
     printf("ha mqtt payload tests passed\n");
     return 0;
 }

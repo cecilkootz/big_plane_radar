@@ -79,6 +79,8 @@ static constexpr int AIRCRAFT_LABEL_LINE_HEIGHT = 7;
 static constexpr int AIRCRAFT_LABEL_PADDING = 1;
 static constexpr uint8_t MAP_BRIGHTNESS_MIN = 20;
 static constexpr uint8_t MAP_BRIGHTNESS_DEFAULT = 100;
+static constexpr uint8_t SCREEN_BRIGHTNESS_MIN = 10;
+static constexpr uint8_t SCREEN_BRIGHTNESS_DEFAULT = 100;
 static constexpr uint8_t AIRPORT_COUNT_DEFAULT = 1;
 static constexpr uint8_t AIRPORT_COUNT_MAX = 3;
 static constexpr uint16_t AIRPORT_RADIUS_DEFAULT_KM = 100;
@@ -92,7 +94,8 @@ static constexpr uint32_t RADAR_DRAW_INTERVAL_MS = 0;
 static constexpr uint32_t RADAR_DRAW_ON_BATTERY_INTERVAL_MS = 250;
 static constexpr uint32_t BATTERY_SAMPLE_INTERVAL_MS = 2000;
 static constexpr uint32_t BATTERY_PRIME_SAMPLE_INTERVAL_MS = 250;
-static constexpr uint8_t BACKLIGHT_EXTERNAL_PERCENT = 100;
+// Battery runtime matters more than a bright panel, so the user brightness is
+// capped rather than overridden while unplugged.
 static constexpr uint8_t BACKLIGHT_ON_BATTERY_PERCENT = 60;
 static constexpr uint32_t AIRCRAFT_EXTRAPOLATE_MAX_MS = 30000;
 static constexpr uint32_t ROUTE_LOOKUP_INTERVAL_MS = 5000;
@@ -102,6 +105,7 @@ static constexpr uint32_t ROUTE_LOOKUP_RETRY_MS = 600000;
 static constexpr uint32_t ROUTE_LOOKUP_TRANSIENT_RETRY_MS = 15000;
 static constexpr uint32_t ROUTE_CACHE_STALE_MS = 60000;
 static constexpr uint32_t ROUTE_HTTP_TIMEOUT_MS = 2500;
+static constexpr uint32_t MQTT_RESTART_MIN_UPTIME_MS = 15000;
 static constexpr uint32_t BOOT_SETUP_WINDOW_MS = 4000;
 static constexpr uint32_t TOUCH_LONG_PRESS_MS = 1200;
 static constexpr uint32_t TOUCH_RELEASE_DEBOUNCE_MS = 80;
@@ -167,6 +171,7 @@ struct AppConfig {
         : MapProvider::None;
     String stadiaApiKey = DEFAULT_STADIA_API_KEY;
     uint8_t mapBrightness = MAP_BRIGHTNESS_DEFAULT;
+    uint8_t screenBrightness = SCREEN_BRIGHTNESS_DEFAULT;
     bool mqttEnabled = false;
     String mqttHost;
     uint16_t mqttPort = 1883;
@@ -323,7 +328,8 @@ static volatile uint8_t backlightTarget = 1;
 static bool backlightOn = true;
 static bool backlightWakeAwaitingRelease = false;
 static volatile bool mqttStatusDirty = false;
-static volatile bool mapBrightnessReloadPending = false;
+static volatile bool screenBrightnessApplyPending = false;
+static volatile bool restartRequested = false;
 static uint32_t lastMqttStatusMs = 0;
 
 static void lockState() {
@@ -1321,6 +1327,10 @@ static void loadConfig() {
         static_cast<int>(MAP_BRIGHTNESS_MIN),
         std::min(100, static_cast<int>(prefs.getUChar("mapBright", MAP_BRIGHTNESS_DEFAULT)))
     ));
+    config.screenBrightness = static_cast<uint8_t>(std::max(
+        static_cast<int>(SCREEN_BRIGHTNESS_MIN),
+        std::min(100, static_cast<int>(prefs.getUChar("scrBright", SCREEN_BRIGHTNESS_DEFAULT)))
+    ));
     config.mqttEnabled = prefs.getBool("mqttEn", false);
     config.mqttHost = prefs.getString("mqttHost", "");
     config.mqttPort = prefs.getUShort("mqttPort", 1883);
@@ -1349,6 +1359,7 @@ static void saveConfig() {
     prefs.putUChar("map", static_cast<uint8_t>(config.mapProvider));
     prefs.putString("stadiaKey", config.stadiaApiKey);
     prefs.putUChar("mapBright", config.mapBrightness);
+    prefs.putUChar("scrBright", config.screenBrightness);
     prefs.putBool("mqttEn", config.mqttEnabled);
     prefs.putString("mqttHost", config.mqttHost);
     prefs.putUShort("mqttPort", config.mqttPort);
@@ -1387,22 +1398,21 @@ static void handleMqttCommand(HaMqtt::Command command, const char *value) {
             break;
         }
         break;
-    case HaMqtt::Command::MapBrightness: {
+    case HaMqtt::Command::ScreenBrightness: {
         long requested = strtol(value, nullptr, 10);
-        if (requested < MAP_BRIGHTNESS_MIN || requested > 100) {
+        if (requested < SCREEN_BRIGHTNESS_MIN || requested > 100) {
             break;
         }
         uint8_t brightness = static_cast<uint8_t>(requested);
         lockState();
-        bool changed = config.mapBrightness != brightness;
+        bool changed = config.screenBrightness != brightness;
         if (changed) {
-            config.mapBrightness = brightness;
+            config.screenBrightness = brightness;
             saveConfig();
         }
-        bool wantReload = changed && config.mapProvider == MapProvider::Stadia;
         unlockState();
-        if (wantReload) {
-            mapBrightnessReloadPending = true;
+        if (changed) {
+            screenBrightnessApplyPending = true;
         }
         mqttStatusDirty = true;
         break;
@@ -1412,6 +1422,12 @@ static void handleMqttCommand(HaMqtt::Command command, const char *value) {
             backlightTarget = 1;
         } else if (strcmp(value, "OFF") == 0) {
             backlightTarget = 0;
+        }
+        break;
+    case HaMqtt::Command::Restart:
+        // A press retained on the broker must not turn into a boot loop.
+        if (strcmp(value, "PRESS") == 0 && millis() >= MQTT_RESTART_MIN_UPTIME_MS) {
+            restartRequested = true;
         }
         break;
     }
@@ -1596,6 +1612,14 @@ static void handleRoot() {
     body += F("'>");
     body += F("<small>The radar continues without a map if this is empty or the map request fails.</small></section>");
 
+    if (screen.supportsBacklightBrightness()) {
+        body += F("<section><h2>Display</h2><label class='field'>Screen brightness</label><div class='range-row'><input id='screen-brightness' name='screen_brightness' type='range' min='10' max='100' step='5' value='");
+        body += String(config.screenBrightness);
+        body += F("' oninput=\"document.getElementById('screen-brightness-value').value=this.value+'%'\"><output id='screen-brightness-value'>");
+        body += String(config.screenBrightness);
+        body += F("%</output></div><small>Backlight level on external power; running on battery caps it at 60%.</small></section>");
+    }
+
     body += F("<section><h2>Home Assistant</h2><label class='check'><input type='checkbox' name='mqtt' ");
     if (config.mqttEnabled) body += F("checked");
     body += F(">Publish to MQTT</label>");
@@ -1607,7 +1631,7 @@ static void handleRoot() {
     body += htmlEscape(config.mqttUser);
     body += F("'><label class='field'>MQTT password</label><input name='mqtt_pass' type='password' value='");
     body += htmlEscape(config.mqttPass);
-    body += F("'><small>Adds aircraft sensors plus range, map brightness, and display controls to Home Assistant via MQTT discovery. Requires an MQTT broker, for example the Mosquitto add-on.</small></section>");
+    body += F("'><small>Adds aircraft sensors plus range, screen brightness, display power, and restart controls to Home Assistant via MQTT discovery. Requires an MQTT broker, for example the Mosquitto add-on.</small></section>");
     body += F("<button class='save' type='submit'>Save and reboot</button></form>");
     body += F("<p><a href='/screenshot.bmp'>Download current screen BMP</a></p>");
     body += F("<p><small>Tap radar: range preset. Tap an aircraft row: toggle its track. Long press: setup portal. Range is saved.</small></p>");
@@ -1723,6 +1747,13 @@ static void handleSave() {
         static_cast<int>(MAP_BRIGHTNESS_MIN),
         std::min(100, requestedMapBrightness)
     ));
+    int requestedScreenBrightness = server.hasArg("screen_brightness")
+        ? server.arg("screen_brightness").toInt()
+        : config.screenBrightness;
+    uint8_t screenBrightness = static_cast<uint8_t>(std::max(
+        static_cast<int>(SCREEN_BRIGHTNESS_MIN),
+        std::min(100, requestedScreenBrightness)
+    ));
     bool mqttEnabled = server.hasArg("mqtt");
     String mqttHost = server.arg("mqtt_host");
     mqttHost.trim();
@@ -1754,6 +1785,7 @@ static void handleSave() {
     config.mapProvider = mapProvider;
     config.stadiaApiKey = stadiaApiKey;
     config.mapBrightness = mapBrightness;
+    config.screenBrightness = screenBrightness;
     config.mqttEnabled = mqttEnabled;
     config.mqttHost = mqttHost;
     config.mqttPort = mqttPort;
@@ -3975,6 +4007,25 @@ static bool shouldDrawRadarFrame(uint32_t now) {
     return dirty || (hasAircraft && now - previousDrawMs >= drawInterval);
 }
 
+// Dimming talks to the 7B's board controller over I2C, so it belongs to the
+// task that owns the panel.
+static void applyScreenBrightness() {
+    if (!screen.supportsBacklightBrightness()) {
+        return;
+    }
+    lockState();
+    uint8_t percent = config.screenBrightness;
+    unlockState();
+    if (runningOnBattery) {
+        percent = std::min(percent, BACKLIGHT_ON_BATTERY_PERCENT);
+    }
+    if (!screen.setBacklightBrightnessPercent(percent)) {
+        RADAR_LOGE("[display] brightness change failed\n");
+        return;
+    }
+    RADAR_LOGI("[display] brightness %u%%\n", static_cast<unsigned>(percent));
+}
+
 static void serviceBatteryMonitor(uint32_t now) {
     if (!screen.supportsBatteryTelemetry()) return;
     uint32_t sampleInterval = batteryTracker.primed()
@@ -3999,9 +4050,7 @@ static void serviceBatteryMonitor(uint32_t now) {
 
     if (!wasValid || onBattery != wasOnBattery) {
         runningOnBattery = onBattery;
-        screen.setBacklightBrightnessPercent(
-            onBattery ? BACKLIGHT_ON_BATTERY_PERCENT : BACKLIGHT_EXTERNAL_PERCENT
-        );
+        applyScreenBrightness();
         RADAR_LOGI(
             "[power] %s v=%.2f soc=%d\n",
             onBattery ? "on battery" : "external power",
@@ -4019,48 +4068,6 @@ static void serviceBatteryMonitor(uint32_t now) {
         }
         unlockState();
     }
-}
-
-static void feedWatchdogMapProgress(const RadarMap::LoadProgress &, void *) {
-    AppWatchdog::feed();
-}
-
-// Brightness is baked into the cached map views, so applying a new value
-// means re-fetching every view. Runs on the network task; the radar falls
-// back to the plain background per view until it reloads.
-static void serviceMapBrightnessReload() {
-    if (!mapBrightnessReloadPending) {
-        return;
-    }
-    mapBrightnessReloadPending = false;
-    if (!mapRuntimeReady) {
-        return;
-    }
-    lockState();
-    double centerLat = config.lat;
-    double centerLon = config.lon;
-    String apiKey = config.stadiaApiKey;
-    uint8_t brightness = config.mapBrightness;
-    unlockState();
-    RADAR_LOGI("[mqtt] reloading map views brightness=%u\n",
-               static_cast<unsigned>(brightness));
-    for (size_t i = 0; i < RANGE_COUNT; i++) {
-        AppWatchdog::feed();
-        RadarMap::background.fetchStadia(
-            centerLat,
-            centerLon,
-            ranges[i].outerKm,
-            RADAR_RADIUS,
-            apiKey,
-            brightness,
-            i,
-            feedWatchdogMapProgress,
-            nullptr
-        );
-    }
-    lockState();
-    networkDataDirty = true;
-    unlockState();
 }
 
 static void serviceMqttStatus(uint32_t now) {
@@ -4081,7 +4088,7 @@ static void serviceMqttStatus(uint32_t now) {
     status.uptimeS = millis() / 1000;
     lockState();
     status.rangeLabel = rangeLabel();
-    status.mapBrightness = config.mapBrightness;
+    status.screenBrightness = config.screenBrightness;
     unlockState();
     status.displayOn = backlightOn;
     status.batteryPercent = batteryDisplayPercent;
@@ -4115,7 +4122,6 @@ static void networkTaskMain(void *) {
             }
 
             serviceRouteLookup();
-            serviceMapBrightnessReload();
             serviceMqttStatus(now);
         }
 
@@ -4299,6 +4305,7 @@ void setup() {
         "READING SAVED SETTINGS"
     );
     loadConfig();
+    applyScreenBrightness();
     selectConfiguredAirports();
     mapRuntimeReady = config.mapProvider == MapProvider::Stadia &&
                       !config.stadiaApiKey.isEmpty() &&
@@ -4366,10 +4373,11 @@ void setup() {
     mqttMeta.model = screen.modelName();
     mqttMeta.configurationUrl = "http://plane-radar.local/";
     mqttMeta.hasBatteryTelemetry = screen.supportsBatteryTelemetry();
+    mqttMeta.hasBacklightBrightness = screen.supportsBacklightBrightness();
     HaMqttPayloads::EntityLimits mqttLimits;
     mqttLimits.rangeOptions = mqttRangeOptions;
     mqttLimits.rangeOptionCount = RANGE_COUNT;
-    mqttLimits.brightnessMin = MAP_BRIGHTNESS_MIN;
+    mqttLimits.brightnessMin = SCREEN_BRIGHTNESS_MIN;
     mqttLimits.brightnessMax = 100;
     mqttLimits.brightnessStep = 5;
     HaMqtt::configure(mqttSettings, mqttMeta, mqttLimits, handleMqttCommand);
@@ -4498,6 +4506,24 @@ void setup() {
     AppWatchdog::feed();
 }
 
+static void serviceScreenBrightness() {
+    if (!screenBrightnessApplyPending) {
+        return;
+    }
+    screenBrightnessApplyPending = false;
+    applyScreenBrightness();
+}
+
+static void serviceRestartRequest() {
+    if (!restartRequested) {
+        return;
+    }
+    RADAR_LOGI("[mqtt] restart requested\n");
+    RADAR_LOGE_FLUSH();
+    delay(100);
+    ESP.restart();
+}
+
 static void serviceBacklight() {
     bool targetOn = backlightTarget != 0;
     if (targetOn == backlightOn) {
@@ -4516,7 +4542,9 @@ static void serviceBacklight() {
 void loop() {
     AppWatchdog::feed();
     server.handleClient();
+    serviceRestartRequest();
     serviceBacklight();
+    serviceScreenBrightness();
     if (backlightOn && !backlightWakeAwaitingRelease) {
         handleTouch();
     } else if (screen.readTouch(nullptr, nullptr)) {
