@@ -95,8 +95,10 @@ Wi-Fi.
 
 The first map-enabled boot downloads the XYZ tiles needed for four map views.
 Keep the device powered and wait for `TILE CACHE` to finish view `4/4`; the
-radar opens automatically afterwards. The boot log shows the view, XYZ tile,
-zoom, dimensions, PNG size, download progress, and decode time.
+radar opens automatically afterwards. On the 7B, a mounted TF card keeps the
+downloaded PNG tiles across restarts. The boot log shows whether each tile came
+from SD or the network, plus the view, XYZ tile, zoom, dimensions, PNG size,
+download progress, and decode time.
 
 ### Everyday controls
 
@@ -179,8 +181,9 @@ appears as `/dev/ttyACM*` or `/dev/ttyUSB*`; the user may need access to the
 - configurable map brightness from 20% to 100%;
 - configurable screen brightness from 10% to 100% on the 7B, capped at 60% while
   the board runs on battery;
-- all four map ranges are downloaded once during boot and cached in PSRAM, so
-  changing radar range performs no additional Stadia request;
+- all four map ranges are assembled during boot and cached in PSRAM, so changing
+  radar range performs no additional Stadia request; the 7B can also retain the
+  source PNG tiles on a TF card across restarts;
 - downloaded maps are bilinearly downsampled to the display for smoother roads
   and boundaries;
 - with a map loaded, aircraft use the full rectangular map viewport and
@@ -399,12 +402,29 @@ and in your shell history, so keep them out of commits and out of public
 builds. Anything saved from the setup page afterwards lives in NVS and takes
 precedence over these defaults.
 
-When Stadia is enabled, boot downloads and assembles the 256x256 XYZ tiles
-needed for each of the four range presets. The rendered views remain in PSRAM
-until restart. They are refreshed only on the next boot, including after
-changing the radar coordinates in setup. The boot log reports both view and
-XYZ-tile progress; it shows `SKIP` when maps are disabled and `NO KEY` when
-Stadia is selected without a key.
+When Stadia is enabled, boot assembles the 256x256 XYZ tiles needed for each of
+the four range presets. The rendered views remain in PSRAM until restart. The
+boot log reports both view and XYZ-tile progress; it shows `SKIP` when maps are
+disabled and `NO KEY` when Stadia is selected without a key.
+
+### Optional 7B TF-card tile cache
+
+The 7B automatically uses an installed FAT16 or FAT32 TF/microSD card as a
+persistent tile cache. FAT32 is recommended; a 2 GB card is more than enough.
+The firmware never formats a card automatically. If the boot log reports that
+no mountable FAT card was found, format it on a computer and restart the board.
+The original LCD-7 and a 7B without a usable card keep the existing network and
+PSRAM-only behavior.
+
+Tiles are stored below
+`/plane-radar/maps/stadia/alidade_smooth_dark/v1/`. Each complete tile is reused
+for 30 days, independent of the provider's shorter browser-cache lifetime.
+Expired entries are conditionally revalidated with
+`ETag` or `Last-Modified`, so unchanged tiles can receive an HTTP 304 without
+being downloaded again. If Wi-Fi or refresh fails, the last complete cached PNG
+is used. New downloads are decoded before replacing an old file, and temporary
+plus backup files protect the last good copy from interrupted writes. The cache
+is capped at 95 MB to stay below Stadia's 100 MB per-device offline-cache limit.
 
 ### Upload over USB
 

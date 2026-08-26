@@ -40,11 +40,11 @@ inline int percentFromVoltage(float volts) {
 
 // Infers external power vs battery discharge from voltage alone, because the
 // board's CS8501 power-path chip exposes no VBUS signal. Plug/unplug events
-// appear as voltage steps between consecutive samples; steady state is
-// classified by average level with hysteresis. Level rules stay silent until
-// the averaging window has fully turned over after a flip, so they cannot
-// flip back based on pre-event samples. The step threshold sits above the
-// transient our own backlight dimming causes, so steps stay trusted.
+// appear as sustained voltage steps; steady state is classified by average
+// level with hysteresis. Comparing the older and newer halves of the sample
+// window rejects the single-sample ADC jumps seen on the 7B. Level and step
+// rules stay silent until the window has fully turned over after a flip, so
+// the backlight change itself cannot immediately reverse the decision.
 class PowerStateTracker {
 public:
     static constexpr size_t WINDOW = 8;
@@ -55,31 +55,36 @@ public:
     static constexpr float LOAD_SAG_COMPENSATION_VOLTS = 0.08f;
 
     void addSample(float volts) {
-        bool havePrevious = _count > 0;
-        float previous = havePrevious
-            ? _samples[(_head + WINDOW - 1) % WINDOW]
-            : 0.0f;
         _samples[_head] = volts;
         _head = (_head + 1) % WINDOW;
         if (_count < WINDOW) _count++;
         if (_samplesSinceFlip < WINDOW) _samplesSinceFlip++;
 
-        if (havePrevious) {
-            float dv = volts - previous;
-            if (dv >= STEP_VOLTS) {
-                setState(false);
-                return;
-            }
-            if (dv <= -STEP_VOLTS) {
-                setState(true);
-                return;
-            }
-        }
         if (!primed() || _samplesSinceFlip < WINDOW) return;
+        float older = 0.0f;
+        float newer = 0.0f;
+        constexpr size_t HALF = WINDOW / 2;
+        for (size_t i = 0; i < HALF; i++) {
+            older += _samples[(_head + i) % WINDOW];
+            newer += _samples[(_head + HALF + i) % WINDOW];
+        }
+        float sustainedStep = (newer - older) / static_cast<float>(HALF);
         float average = filteredVolts();
+        // A high absolute voltage is decisive evidence of external power. Do
+        // not let normal ADC drift around 4.4 V masquerade as an unplug step.
         if (average >= EXTERNAL_MIN_VOLTS) {
             setState(false);
-        } else if (average <= BATTERY_MAX_VOLTS) {
+            return;
+        }
+        if (sustainedStep >= STEP_VOLTS) {
+            setState(false);
+            return;
+        }
+        if (sustainedStep <= -STEP_VOLTS) {
+            setState(true);
+            return;
+        }
+        if (average <= BATTERY_MAX_VOLTS) {
             setState(true);
         }
     }

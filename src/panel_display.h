@@ -76,6 +76,9 @@ public:
     // switch its backlight but not dim it.
     bool supportsBacklightBrightness() const;
     bool setBacklightBrightnessPercent(uint8_t percent);
+    // The 7B routes the TF card's D3/CS line through EXIO4. SDMMC 1-bit mode
+    // requires that line high; it is not the ESP32's GPIO4.
+    bool prepareSdCard();
     int getRotation() const { return 0; }
     void startWrite() {}
     void endWrite() {}

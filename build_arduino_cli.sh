@@ -34,7 +34,7 @@ DEFAULT_MQTT_PASSWORD="${DEFAULT_MQTT_PASSWORD:-}"
 # Unset means "on when a broker was given"; an explicit value always wins.
 DEFAULT_MQTT_ENABLED="${DEFAULT_MQTT_ENABLED:-}"
 LOG_LEVEL="${LOG_LEVEL:-info}"
-RGB_BOUNCE_LINES="${RGB_BOUNCE_LINES:-10}"
+RGB_BOUNCE_LINES="${RGB_BOUNCE_LINES:-20}"
 RGB_7B_PCLK_MHZ="${RGB_7B_PCLK_MHZ:-}"
 HIGH_PERF_ROOT="${PLANE_RADAR_HIGH_PERF_ROOT:-$HOME/.cache/big-plane-radar/arduino-high-perf-3.2.0}"
 

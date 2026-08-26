@@ -61,7 +61,7 @@ int main() {
         PowerStateTracker tracker;
         feedSteady(tracker, 4.17f, PowerStateTracker::WINDOW);
         CHECK(!tracker.onBattery());
-        tracker.addSample(4.05f);
+        feedSteady(tracker, 4.05f, PowerStateTracker::WINDOW / 2);
         CHECK(tracker.onBattery());
         feedSteady(tracker, 4.06f, 3 * PowerStateTracker::WINDOW);
         CHECK(tracker.onBattery());
@@ -73,7 +73,8 @@ int main() {
         PowerStateTracker tracker;
         feedSteady(tracker, 3.80f, PowerStateTracker::WINDOW);
         CHECK(tracker.onBattery());
-        tracker.addSample(3.95f);
+        feedSteady(tracker, 3.80f, PowerStateTracker::WINDOW);
+        feedSteady(tracker, 3.95f, PowerStateTracker::WINDOW / 2);
         CHECK(!tracker.onBattery());
         feedSteady(tracker, 4.16f, PowerStateTracker::WINDOW);
         CHECK(!tracker.onBattery());
@@ -84,10 +85,29 @@ int main() {
         // threshold and must not flip the state back.
         PowerStateTracker tracker;
         feedSteady(tracker, 4.17f, PowerStateTracker::WINDOW);
-        tracker.addSample(4.05f);
+        feedSteady(tracker, 4.05f, PowerStateTracker::WINDOW / 2);
         CHECK(tracker.onBattery());
         tracker.addSample(4.10f);
         CHECK(tracker.onBattery());
+    }
+
+    {
+        // Alternating ADC jumps are noise, not repeated plug/unplug events.
+        PowerStateTracker tracker;
+        feedSteady(tracker, 4.42f, PowerStateTracker::WINDOW);
+        for (size_t i = 0; i < 4 * PowerStateTracker::WINDOW; i++) {
+            tracker.addSample(i % 2 == 0 ? 4.30f : 4.52f);
+            CHECK(!tracker.onBattery());
+        }
+    }
+
+    {
+        // Even a sustained downward ADC trend cannot mean battery power while
+        // the absolute voltage remains firmly in the external-power range.
+        PowerStateTracker tracker;
+        feedSteady(tracker, 4.52f, PowerStateTracker::WINDOW);
+        feedSteady(tracker, 4.30f, PowerStateTracker::WINDOW / 2);
+        CHECK(!tracker.onBattery());
     }
 
     {

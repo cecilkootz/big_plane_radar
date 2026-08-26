@@ -555,6 +555,19 @@ bool Canvas::setBacklightBrightnessPercent(uint8_t percent) {
     return write7BRegisterDriver(0x05, static_cast<uint8_t>(duty * 255 / 100));
 }
 
+bool Canvas::prepareSdCard() {
+    if (_model != Model::TouchLcd7B) {
+        return false;
+    }
+    constexpr uint8_t SD_CS = 1U << 4;
+    uint8_t state = static_cast<uint8_t>(lcd7bOutputState | SD_CS);
+    if (!write7BRegisterDriver(0x03, state)) {
+        return false;
+    }
+    lcd7bOutputState = state;
+    return true;
+}
+
 uint16_t Canvas::color565(uint8_t r, uint8_t g, uint8_t b) const {
     return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 }

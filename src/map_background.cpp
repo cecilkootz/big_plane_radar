@@ -1,9 +1,12 @@
 #include "map_background.h"
 #include "app_log.h"
+#include "map_cache_policy.h"
 #include "map_geometry.h"
+#include "map_tile_cache.h"
 
 #include <HTTPClient.h>
 #include <PNGdec.h>
+#include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <algorithm>
 #include <esp_heap_caps.h>
@@ -76,12 +79,14 @@ static bool readHttpBody(
     size_t &size,
     LoadProgress &progress,
     LoadProgressCallback callback,
-    void *context
+    void *context,
+    const char *&error
 ) {
+    error = nullptr;
     int contentLength = http.getSize();
     if (contentLength <= 0 || static_cast<size_t>(contentLength) > MAP_MAX_PNG_BYTES) {
         RADAR_LOGE("[map] invalid tile content length=%d\n", contentLength);
-        emitProgress(progress, LoadPhase::Error, callback, context, "INVALID CONTENT LENGTH");
+        error = "INVALID CONTENT LENGTH";
         return false;
     }
 
@@ -96,7 +101,7 @@ static bool readHttpBody(
     ));
     if (data == nullptr) {
         RADAR_LOGE("[map] tile PNG allocation failed bytes=%d\n", contentLength);
-        emitProgress(progress, LoadPhase::Error, callback, context, "PNG ALLOCATION FAILED");
+        error = "PNG ALLOCATION FAILED";
         return false;
     }
 
@@ -140,7 +145,7 @@ static bool readHttpBody(
                    static_cast<unsigned>(received), contentLength);
         progress.receivedBytes = received;
         progress.viewReceivedBytes = completedBytes + received;
-        emitProgress(progress, LoadPhase::Error, callback, context, "INCOMPLETE DOWNLOAD");
+        error = "INCOMPLETE DOWNLOAD";
         heap_caps_free(data);
         data = nullptr;
         return false;
@@ -294,7 +299,7 @@ static bool decodeTilePng(
     return true;
 }
 
-static bool downloadTile(
+static bool loadTile(
     WiFiClientSecure &client,
     HTTPClient &http,
     const MapGeometry &geometry,
@@ -311,82 +316,197 @@ static bool downloadTile(
     void *callbackContext
 ) {
     int tileX = wrapTileX(unwrappedTileX, geometry.zoom);
+    tileDecodeErrorDetail[0] = '\0';
     progress.tileX = tileX;
     progress.tileY = tileY;
     progress.httpStatus = 0;
     progress.receivedBytes = 0;
     progress.totalBytes = 0;
-    emitProgress(progress, LoadPhase::Request, callback, callbackContext);
+    TileCacheMetadata cachedMetadata;
+    bool cached = tileCache.lookup(geometry.zoom, tileX, tileY, cachedMetadata);
+    bool clockValid = tileCache.hasValidClock();
 
-    char url[192];
-    snprintf(
-        url,
-        sizeof(url),
-        STADIA_RASTER_TILE_URL,
-        geometry.zoom,
-        tileX,
-        tileY
-    );
-    if (!http.begin(client, url)) {
-        RADAR_LOGE("[map] tile HTTP begin failed z=%d x=%d y=%d\n",
-                   geometry.zoom, tileX, tileY);
-        emitProgress(progress, LoadPhase::Error, callback, callbackContext, "HTTP BEGIN FAILED");
-        return false;
-    }
-    String authorization = F("Stadia-Auth ");
-    authorization += apiKey;
-    http.addHeader(F("Authorization"), authorization);
-    int status = http.GET();
-    progress.httpStatus = status;
-    emitProgress(progress, LoadPhase::Response, callback, callbackContext);
-    if (status != HTTP_CODE_OK) {
-        RADAR_LOGE("[map] tile HTTP status=%d z=%d x=%d y=%d\n",
-                   status, geometry.zoom, tileX, tileY);
-        emitProgress(progress, LoadPhase::Error, callback, callbackContext, "HTTP REQUEST FAILED");
-        http.end();
-        return false;
-    }
-
-    uint8_t *pngData = nullptr;
-    size_t pngSize = 0;
-    bool downloaded = readHttpBody(
-        http,
-        pngData,
-        pngSize,
-        progress,
-        callback,
-        callbackContext
-    );
-    http.end();
-    if (!downloaded) return false;
-
-    uint32_t startedMs = millis();
-    emitProgress(progress, LoadPhase::Decode, callback, callbackContext);
-    bool decoded = decodeTilePng(
-        decoder,
-        line,
-        pngData,
-        pngSize,
-        strip,
-        stripWidth,
-        destinationX,
-        geometry.zoom,
-        tileX,
-        tileY
-    );
-    heap_caps_free(pngData);
-    progress.decodeMs += millis() - startedMs;
-    if (!decoded) {
-        emitProgress(
-            progress,
-            LoadPhase::Error,
-            callback,
-            callbackContext,
-            tileDecodeErrorDetail[0] != '\0' ? tileDecodeErrorDetail : "PNG DECODE FAILED"
+    auto decodeData = [&](uint8_t *pngData, size_t pngSize, LoadPhase sourcePhase,
+                          bool countBytes) {
+        progress.receivedBytes = pngSize;
+        progress.totalBytes = pngSize;
+        if (countBytes) progress.viewReceivedBytes += pngSize;
+        emitProgress(progress, sourcePhase, callback, callbackContext);
+        uint32_t startedMs = millis();
+        emitProgress(progress, LoadPhase::Decode, callback, callbackContext);
+        bool decoded = decodeTilePng(
+            decoder,
+            line,
+            pngData,
+            pngSize,
+            strip,
+            stripWidth,
+            destinationX,
+            geometry.zoom,
+            tileX,
+            tileY
         );
-        return false;
+        progress.decodeMs += millis() - startedMs;
+        return decoded;
+    };
+
+    auto readAndDecodeCached = [&](LoadPhase sourcePhase) {
+        uint8_t *pngData = nullptr;
+        size_t pngSize = 0;
+        if (!tileCache.read(
+                geometry.zoom, tileX, tileY, MAP_MAX_PNG_BYTES, pngData, pngSize)) {
+            return false;
+        }
+        bool decoded = decodeData(pngData, pngSize, sourcePhase, true);
+        heap_caps_free(pngData);
+        if (!decoded) {
+            tileCache.remove(geometry.zoom, tileX, tileY);
+        }
+        return decoded;
+    };
+
+    if (cached && (!clockValid || CachePolicy::isFresh(
+                       tileCache.now(), cachedMetadata.expiresAt))) {
+        if (readAndDecodeCached(LoadPhase::Cache)) {
+            RADAR_LOGI("[map-cache] hit z=%d x=%d y=%d\n", geometry.zoom, tileX, tileY);
+            return true;
+        }
+        cached = false;
     }
-    return true;
+
+    const char *failure = WiFi.status() == WL_CONNECTED
+        ? "HTTP REQUEST FAILED"
+        : "WIFI NOT CONNECTED";
+    if (WiFi.status() == WL_CONNECTED) {
+        emitProgress(progress, LoadPhase::Request, callback, callbackContext);
+
+        char url[192];
+        snprintf(
+            url,
+            sizeof(url),
+            STADIA_RASTER_TILE_URL,
+            geometry.zoom,
+            tileX,
+            tileY
+        );
+        if (!http.begin(client, url)) {
+            RADAR_LOGE("[map] tile HTTP begin failed z=%d x=%d y=%d\n",
+                       geometry.zoom, tileX, tileY);
+            failure = "HTTP BEGIN FAILED";
+        } else {
+            static const char *RESPONSE_HEADERS[] = {
+                "Cache-Control", "Age", "ETag", "Last-Modified", "Date"
+            };
+            http.collectHeaders(
+                RESPONSE_HEADERS,
+                sizeof(RESPONSE_HEADERS) / sizeof(RESPONSE_HEADERS[0])
+            );
+            String authorization = F("Stadia-Auth ");
+            authorization += apiKey;
+            http.addHeader(F("Authorization"), authorization);
+            if (cached && !cachedMetadata.etag.isEmpty()) {
+                http.addHeader(F("If-None-Match"), cachedMetadata.etag);
+            } else if (cached && !cachedMetadata.lastModified.isEmpty()) {
+                http.addHeader(F("If-Modified-Since"), cachedMetadata.lastModified);
+            }
+            int status = http.GET();
+            progress.httpStatus = status;
+            emitProgress(progress, LoadPhase::Response, callback, callbackContext);
+
+            tileCache.syncClockFromHttpDate(http.header("Date"));
+
+            String cacheControl = http.header("Cache-Control");
+            String ageValue = http.header("Age");
+            uint32_t responseAge = static_cast<uint32_t>(strtoul(ageValue.c_str(), nullptr, 10));
+            CachePolicy::ResponsePolicy responsePolicy =
+                CachePolicy::responsePolicy(cacheControl.c_str(), responseAge);
+            TileCacheMetadata responseMetadata = cachedMetadata;
+            responseMetadata.storedAt = tileCache.now();
+            responseMetadata.expiresAt = tileCache.hasValidClock()
+                ? responseMetadata.storedAt + responsePolicy.lifetimeSeconds
+                : 0;
+            String responseEtag = http.header("ETag");
+            String responseLastModified = http.header("Last-Modified");
+            if (!responseEtag.isEmpty()) responseMetadata.etag = responseEtag;
+            if (!responseLastModified.isEmpty()) {
+                responseMetadata.lastModified = responseLastModified;
+            }
+
+            if (status == HTTP_CODE_NOT_MODIFIED && cached) {
+                http.end();
+                if (!responsePolicy.storeAllowed) {
+                    tileCache.remove(geometry.zoom, tileX, tileY);
+                    cached = false;
+                    failure = "CACHE DISALLOWED";
+                } else {
+                    tileCache.updateMetadata(
+                        geometry.zoom, tileX, tileY, responseMetadata);
+                    if (readAndDecodeCached(LoadPhase::Cache)) {
+                        RADAR_LOGI("[map-cache] revalidated z=%d x=%d y=%d\n",
+                                   geometry.zoom, tileX, tileY);
+                        return true;
+                    }
+                    cached = false;
+                    failure = "CACHED PNG INVALID";
+                }
+            } else if (status == HTTP_CODE_OK) {
+                uint8_t *pngData = nullptr;
+                size_t pngSize = 0;
+                const char *downloadError = nullptr;
+                bool downloaded = readHttpBody(
+                    http,
+                    pngData,
+                    pngSize,
+                    progress,
+                    callback,
+                    callbackContext,
+                    downloadError
+                );
+                http.end();
+                if (downloaded) {
+                    bool decoded = decodeData(
+                        pngData, pngSize, LoadPhase::Download, false);
+                    if (decoded) {
+                        if (responsePolicy.storeAllowed) {
+                            tileCache.store(
+                                geometry.zoom,
+                                tileX,
+                                tileY,
+                                pngData,
+                                pngSize,
+                                responseMetadata
+                            );
+                        } else if (cached) {
+                            tileCache.remove(geometry.zoom, tileX, tileY);
+                        }
+                        heap_caps_free(pngData);
+                        return true;
+                    }
+                    failure = tileDecodeErrorDetail[0] != '\0'
+                        ? tileDecodeErrorDetail
+                        : "PNG DECODE FAILED";
+                    heap_caps_free(pngData);
+                } else {
+                    failure = downloadError != nullptr
+                        ? downloadError
+                        : "INCOMPLETE DOWNLOAD";
+                }
+            } else {
+                RADAR_LOGE("[map] tile HTTP status=%d z=%d x=%d y=%d\n",
+                           status, geometry.zoom, tileX, tileY);
+                failure = "HTTP REQUEST FAILED";
+                http.end();
+            }
+        }
+    }
+
+    if (cached && readAndDecodeCached(LoadPhase::StaleCache)) {
+        RADAR_LOGI("[map-cache] stale fallback z=%d x=%d y=%d reason=%s\n",
+                   geometry.zoom, tileX, tileY, failure);
+        return true;
+    }
+    emitProgress(progress, LoadPhase::Error, callback, callbackContext, failure);
+    return false;
 }
 
 static bool renderAvailableRows(
@@ -453,7 +573,7 @@ static bool renderAvailableRows(
     return true;
 }
 
-bool Background::begin(int width, int height, size_t viewCount) {
+bool Background::begin(int width, int height, size_t viewCount, int preloadStripWidth) {
     if (_mutex == nullptr) {
         _mutex = xSemaphoreCreateMutexStatic(&_mutexStorage);
     }
@@ -461,6 +581,9 @@ bool Background::begin(int width, int height, size_t viewCount) {
         viewCount == 0 || viewCount > MAX_VIEWS) {
         return false;
     }
+    int stripCapacity = stripCapacityWidth(width);
+    if (preloadStripWidth <= 0) preloadStripWidth = stripCapacity;
+    if (preloadStripWidth > stripCapacity) return false;
     if (_viewCount > 0) {
         return width == _width && height == _height && viewCount == _viewCount;
     }
@@ -482,6 +605,48 @@ bool Background::begin(int width, int height, size_t viewCount) {
             return false;
         }
     }
+
+    // Reserve the renderer's large scratch allocations before SDMMC and Wi-Fi
+    // start. Both drivers leave enough total memory, but their smaller
+    // allocations split the remaining contiguous regions on the 7B board.
+    _preloadDecoderStorage = heap_caps_calloc(
+        1, sizeof(PNG), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
+    );
+    if (_preloadDecoderStorage == nullptr) {
+        for (size_t allocated = 0; allocated < viewCount; allocated++) {
+            heap_caps_free(_buffers[allocated]);
+            _buffers[allocated] = nullptr;
+        }
+        RADAR_LOGE(
+            "[map] preload decoder allocation failed bytes=%u free_heap=%u largest_heap=%u\n",
+            static_cast<unsigned>(sizeof(PNG)),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL))
+        );
+        return false;
+    }
+    _preloadStripBytes = static_cast<size_t>(preloadStripWidth) *
+        (MAP_TILE_SIZE + 1) * sizeof(uint16_t);
+    _preloadStrip = static_cast<uint16_t *>(heap_caps_malloc(
+        _preloadStripBytes,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+    ));
+    if (_preloadStrip == nullptr) {
+        for (size_t allocated = 0; allocated < viewCount; allocated++) {
+            heap_caps_free(_buffers[allocated]);
+            _buffers[allocated] = nullptr;
+        }
+        heap_caps_free(_preloadDecoderStorage);
+        _preloadDecoderStorage = nullptr;
+        RADAR_LOGE(
+            "[map] preload buffer allocation failed bytes=%u free_psram=%u largest_psram=%u\n",
+            static_cast<unsigned>(_preloadStripBytes),
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM))
+        );
+        _preloadStripBytes = 0;
+        return false;
+    }
     _width = width;
     _height = height;
     _viewCount = viewCount;
@@ -493,6 +658,18 @@ bool Background::begin(int width, int height, size_t viewCount) {
                static_cast<unsigned>(bytes * viewCount),
                static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     return true;
+}
+
+void Background::releasePreloadMemory() {
+    if (_preloadStrip != nullptr) {
+        heap_caps_free(_preloadStrip);
+        _preloadStrip = nullptr;
+        _preloadStripBytes = 0;
+    }
+    if (_preloadDecoderStorage != nullptr) {
+        heap_caps_free(_preloadDecoderStorage);
+        _preloadDecoderStorage = nullptr;
+    }
 }
 
 bool Background::fetchStadia(
@@ -556,15 +733,20 @@ bool Background::fetchStadia(
     }
 
     int stripWidth = geometry.stripWidth;
-    // Allocate every strip at the fixed capacity. A uniformly sized buffer means
-    // each freed strip leaves a slot the next view reuses exactly, avoiding the
-    // PSRAM fragmentation that made a later view's malloc fail while memory was
-    // still free. Processing still uses stripWidth for the sampled span.
-    size_t stripPixels = static_cast<size_t>(stripCapacity) * (MAP_TILE_SIZE + 1);
-    auto *strip = static_cast<uint16_t *>(heap_caps_malloc(
-        stripPixels * sizeof(uint16_t),
-        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
-    ));
+    size_t requiredStripBytes = static_cast<size_t>(stripWidth) *
+        (MAP_TILE_SIZE + 1) * sizeof(uint16_t);
+    bool usingPreloadStrip =
+        _preloadStrip != nullptr && _preloadStripBytes >= requiredStripBytes;
+    // The startup reservation is sized to the widest configured view and reused
+    // by every view, retaining the fragmentation protection without reserving
+    // the geometry's absolute worst case.
+    size_t stripBytes = usingPreloadStrip ? _preloadStripBytes : requiredStripBytes;
+    auto *strip = usingPreloadStrip
+        ? _preloadStrip
+        : static_cast<uint16_t *>(heap_caps_malloc(
+            stripBytes,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
+        ));
     auto *previousLine = static_cast<uint16_t *>(heap_caps_malloc(
         static_cast<size_t>(stripWidth) * sizeof(uint16_t),
         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
@@ -577,9 +759,11 @@ bool Background::fetchStadia(
     // the PSRAM the strip has just about exhausted, which failed partway through
     // every view. Internal DRAM is preferred for the same reason, with PSRAM as
     // the fallback for boards where the internal heap is the tighter one.
-    void *decoderStorage = heap_caps_calloc(
-        1, sizeof(PNG), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (decoderStorage == nullptr) {
+    bool usingPreloadDecoder = _preloadDecoderStorage != nullptr;
+    void *decoderStorage = usingPreloadDecoder
+        ? _preloadDecoderStorage
+        : heap_caps_calloc(1, sizeof(PNG), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (decoderStorage == nullptr && !usingPreloadDecoder) {
         decoderStorage = heap_caps_calloc(
             1, sizeof(PNG), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
@@ -592,17 +776,17 @@ bool Background::fetchStadia(
         RADAR_LOGE(
             "[map] XYZ working buffer allocation failed strip=%u decoder=%u "
             "free_psram=%u largest_psram=%u free_heap=%u largest_heap=%u\n",
-            static_cast<unsigned>(stripPixels * sizeof(uint16_t)),
+            static_cast<unsigned>(stripBytes),
             static_cast<unsigned>(sizeof(PNG)),
             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
         if (line != nullptr) heap_caps_free(line);
-        if (decoderStorage != nullptr) heap_caps_free(decoderStorage);
+        if (decoderStorage != nullptr && !usingPreloadDecoder) heap_caps_free(decoderStorage);
         if (sourceX != nullptr) heap_caps_free(sourceX);
         if (previousLine != nullptr) heap_caps_free(previousLine);
-        if (strip != nullptr) heap_caps_free(strip);
+        if (strip != nullptr && !usingPreloadStrip) heap_caps_free(strip);
         emitProgress(
             progress,
             LoadPhase::Error,
@@ -638,10 +822,10 @@ bool Background::fetchStadia(
         RADAR_LOGE("[map] horizontal XYZ samples exceed strip\n");
         decoder->~PNG();
         heap_caps_free(line);
-        heap_caps_free(decoderStorage);
+        if (!usingPreloadDecoder) heap_caps_free(decoderStorage);
         heap_caps_free(sourceX);
         heap_caps_free(previousLine);
-        heap_caps_free(strip);
+        if (!usingPreloadStrip) heap_caps_free(strip);
         emitProgress(
             progress,
             LoadPhase::Error,
@@ -660,7 +844,7 @@ bool Background::fetchStadia(
         geometry.sourceHeight,
         geometry.tileColumns,
         geometry.tileRows,
-        static_cast<unsigned>(stripPixels * sizeof(uint16_t))
+        static_cast<unsigned>(stripBytes)
     );
 
     WiFiClientSecure client;
@@ -680,7 +864,7 @@ bool Background::fetchStadia(
             progress.tileIndex = static_cast<size_t>(
                 tileRow * geometry.tileColumns + tileColumn
             );
-            loaded = downloadTile(
+            loaded = loadTile(
                 client,
                 http,
                 geometry,
@@ -724,10 +908,10 @@ bool Background::fetchStadia(
 
     decoder->~PNG();
     heap_caps_free(line);
-    heap_caps_free(decoderStorage);
+    if (!usingPreloadDecoder) heap_caps_free(decoderStorage);
     heap_caps_free(sourceX);
     heap_caps_free(previousLine);
-    heap_caps_free(strip);
+    if (!usingPreloadStrip) heap_caps_free(strip);
 
     if (!loaded || nextDestinationY != _height) {
         if (loaded) {

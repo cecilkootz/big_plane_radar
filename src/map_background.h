@@ -7,6 +7,8 @@
 namespace RadarMap {
 
 enum class LoadPhase : uint8_t {
+    Cache,
+    StaleCache,
     Request,
     Response,
     Download,
@@ -41,7 +43,8 @@ using LoadProgressCallback = void (*)(const LoadProgress &progress, void *contex
 
 class Background {
 public:
-    bool begin(int width, int height, size_t viewCount);
+    bool begin(int width, int height, size_t viewCount, int preloadStripWidth = 0);
+    void releasePreloadMemory();
     bool fetchStadia(
         double centerLat,
         double centerLon,
@@ -64,6 +67,9 @@ private:
     size_t _viewCount = 0;
     int _width = 0;
     int _height = 0;
+    uint16_t *_preloadStrip = nullptr;
+    size_t _preloadStripBytes = 0;
+    void *_preloadDecoderStorage = nullptr;
     StaticSemaphore_t _mutexStorage = {};
     SemaphoreHandle_t _mutex = nullptr;
 };

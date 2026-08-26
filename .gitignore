@@ -5,6 +5,7 @@ build/
 __pycache__/
 .serena/
 docs/future_ideas/
+flash.sh
 
 # Keep release binaries explicit.
 !releases/

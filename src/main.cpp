@@ -22,6 +22,8 @@
 #include "ha_mqtt.h"
 #include "label_layout.h"
 #include "map_background.h"
+#include "map_geometry.h"
+#include "map_tile_cache.h"
 #include "panel_display.h"
 #include "route_json.h"
 #include "route_plausibility.h"
@@ -313,6 +315,7 @@ static bool wifiReconnectInProgress = false;
 static bool wifiWasConnected = false;
 static bool forceAdsbFetch = false;
 static bool mapRuntimeReady = false;
+static bool persistentMapCacheReady = false;
 static uint32_t wifiReconnectStartedMs = 0;
 static uint32_t lastReconnectMs = 0;
 static uint32_t lastFetchMs = 0;
@@ -647,6 +650,22 @@ static const RangePreset ranges[] = {
     {33.3f, "25km", "16mi"},
 };
 static constexpr size_t RANGE_COUNT = sizeof(ranges) / sizeof(ranges[0]);
+
+static int configuredMapStripWidth() {
+    int widest = 0;
+    for (const RangePreset &range : ranges) {
+        RadarMap::MapGeometry geometry = RadarMap::mapGeometry(
+            config.lat,
+            config.lon,
+            range.outerKm,
+            RADAR_RADIUS,
+            PANEL_X,
+            SCREEN_H
+        );
+        widest = std::max(widest, geometry.stripWidth);
+    }
+    return widest;
+}
 static size_t rangeIndex = 1;
 static const char *mqttRangeOptions[RANGE_COUNT];
 
@@ -1043,6 +1062,27 @@ static void updateMapBootProgress(
     );
 
     switch (progress.phase) {
+    case RadarMap::LoadPhase::Cache:
+        snprintf(
+            activityLine,
+            sizeof(activityLine),
+            "READING TF CARD / %d/%d/%d.PNG / %uKB",
+            progress.zoom,
+            progress.tileX,
+            progress.tileY,
+            static_cast<unsigned>(progress.totalBytes / 1024)
+        );
+        break;
+    case RadarMap::LoadPhase::StaleCache:
+        snprintf(
+            activityLine,
+            sizeof(activityLine),
+            "STALE SD FALLBACK / %d/%d/%d.PNG",
+            progress.zoom,
+            progress.tileX,
+            progress.tileY
+        );
+        break;
     case RadarMap::LoadPhase::Request:
         snprintf(
             activityLine,
@@ -1154,11 +1194,11 @@ static bool preloadMapCache() {
         setBootStage(BOOT_MAP, BootStatus::NoKey);
         return true;
     }
-    if (!mapRuntimeReady || WiFi.status() != WL_CONNECTED) {
+    if (!mapRuntimeReady) {
         setBootStageDetails(
             BOOT_MAP,
-            mapRuntimeReady ? "MAP CACHE ALLOCATED" : "MAP CACHE ALLOCATION FAILED",
-            WiFi.status() == WL_CONNECTED ? "WIFI CONNECTED" : "WIFI NOT CONNECTED"
+            "MAP CACHE ALLOCATION FAILED",
+            "PSRAM IS NOT READY"
         );
         setBootStage(BOOT_MAP, BootStatus::Fail);
         return false;
@@ -1183,6 +1223,8 @@ static bool preloadMapCache() {
         );
         allLoaded = loaded && allLoaded;
     }
+    RadarMap::background.releasePreloadMemory();
+    RadarMap::tileCache.end();
     if (allLoaded) {
         setBootStage(BOOT_MAP, BootStatus::Ok);
     } else {
@@ -4121,6 +4163,7 @@ static void networkTaskMain(void *) {
         serviceWifiReconnect(now);
         if (WiFi.status() == WL_CONNECTED) {
             HaMqtt::ensureStarted();
+            AppWatchdog::feed();
             bool fetchNow = false;
             lockState();
             if (forceAdsbFetch) {
@@ -4135,9 +4178,12 @@ static void networkTaskMain(void *) {
                 fetchAdsb();
                 lastFetchMs = millis();
             }
+            AppWatchdog::feed();
 
             serviceRouteLookup();
+            AppWatchdog::feed();
             serviceMqttStatus(now);
+            AppWatchdog::feed();
         }
 
         AppWatchdog::feed();
@@ -4324,7 +4370,16 @@ void setup() {
     selectConfiguredAirports();
     mapRuntimeReady = config.mapProvider == MapProvider::Stadia &&
                       !config.stadiaApiKey.isEmpty() &&
-                      RadarMap::background.begin(PANEL_X, SCREEN_H, RANGE_COUNT);
+                      RadarMap::background.begin(
+                          PANEL_X,
+                          SCREEN_H,
+                          RANGE_COUNT,
+                          configuredMapStripWidth()
+                      );
+    persistentMapCacheReady = mapRuntimeReady &&
+        screen.model() == PanelDisplay::Model::TouchLcd7B &&
+        screen.prepareSdCard() &&
+        RadarMap::tileCache.begin();
     char configLine[88];
     char centerLine[88];
     char mapLine[88];
@@ -4343,7 +4398,7 @@ void setup() {
         "MAP / %s / BRIGHTNESS %uPCT / CACHE %s",
         config.mapProvider == MapProvider::Stadia ? "STADIA" : "NONE",
         static_cast<unsigned>(config.mapBrightness),
-        mapRuntimeReady ? "READY" : "OFF"
+        persistentMapCacheReady ? "SD+PSRAM" : (mapRuntimeReady ? "PSRAM" : "OFF")
     );
     snprintf(
         airportLine,
@@ -4430,7 +4485,7 @@ void setup() {
             logStep("connect failed, startPortal begin");
             startPortal();
             setBootStage(BOOT_SERVICES, BootStatus::Ok);
-            setUnavailableMapBootStatus();
+            preloadMapCache();
             setBootStageDetails(BOOT_DATA, "ADSB REQUEST SKIPPED", "WIFI CONNECTION FAILED");
             setBootStage(BOOT_DATA, BootStatus::Skip);
             logStep("connect failed, startPortal end");
@@ -4459,6 +4514,9 @@ void setup() {
                 mqttLine
             );
             setBootStage(BOOT_SERVICES, BootStatus::Ok);
+            if (persistentMapCacheReady) {
+                RadarMap::tileCache.syncClock();
+            }
             preloadMapCache();
             BuildDiagnostics::logMemory("map-cache-ready");
             setBootStage(BOOT_DATA, BootStatus::Running);
