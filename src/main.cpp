@@ -2642,8 +2642,10 @@ static bool routeLabelForCallsign(
     const char *callsign,
     int maxWidth,
     char *out,
-    size_t outLen
+    size_t outLen,
+    bool &uncertain
 ) {
+    uncertain = false;
     if (outLen == 0) return false;
     out[0] = '\0';
     char normalized[10];
@@ -2652,9 +2654,10 @@ static bool routeLabelForCallsign(
     }
 
     const RouteCacheEntry *entry = findRouteCacheEntryIn(entries, entryCount, normalized);
-    if (entry == nullptr || !entry->hasRoute || entry->verdict.rejected) {
+    if (entry == nullptr || !entry->hasRoute) {
         return false;
     }
+    uncertain = entry->verdict.rejected;
 
     size_t originLen = strlen(entry->originCity);
     size_t destinationLen = strlen(entry->destinationCity);
@@ -3610,9 +3613,17 @@ static void drawAircraftList(
             g.drawString(alert, PANEL_TEXT_X, rowY + 32);
         } else {
             char route[(ROUTE_CITY_MAX_LEN * 2) + 8];
+            bool routeUncertain = false;
             if (routeLabelForCallsign(
-                    g, routes, routeCount, item.callsign, textWidth, route, sizeof(route))) {
-                g.setTextColor(colorRunway, rowBg);
+                    g,
+                    routes,
+                    routeCount,
+                    item.callsign,
+                    textWidth,
+                    route,
+                    sizeof(route),
+                    routeUncertain)) {
+                g.setTextColor(routeUncertain ? colorDim : colorRunway, rowBg);
                 g.drawString(route, PANEL_TEXT_X, rowY + 32);
             }
         }

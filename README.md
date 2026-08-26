@@ -175,7 +175,8 @@ appears as `/dev/ttyACM*` or `/dev/ttyUSB*`; the user may need access to the
   tap an aircraft row to toggle its track, while the extrapolated final segment
   remains temporary and is never committed to history;
 - optional route city line populated dynamically from cached callsign lookups at
-  `https://api.adsbdb.com/`; no global city table is embedded in the firmware;
+  `https://api.adsbdb.com/`; the best available route is always shown, with a
+  questionable position/track match dimmed; no global city table is embedded;
 - optional Stadia Maps `Alidade Smooth Dark` raster-tile background using the
   Free plan, with a complete no-map fallback;
 - configurable map brightness from 20% to 100%;

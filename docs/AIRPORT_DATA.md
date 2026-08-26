@@ -60,10 +60,11 @@ lookup time:
 - Three consecutive fixes well inside the corridor lift a rejection, so one
   glitched position cannot suppress a good route for the rest of the flight.
 
-A rejected route shows no route line rather than a wrong one. An aircraft with
-no position yet keeps its route until fixes arrive to judge it, so missing data
-never hides a good route. The trade-off is that a genuine diversion far off its
-filed corridor is also suppressed.
+A rejected route is still the best route ADSBdb has for the callsign, so it is
+shown in the aircraft list using the dim text color rather than hidden. A route
+that agrees with the observed position and track uses the brighter route color.
+This keeps useful route information visible while distinguishing a recycled
+flight number, a genuine diversion, or another questionable match.
 
 Lookup failures are split by kind: a definitive no-data answer is not retried
 for 10 minutes, while a timeout, rate limit, or truncated response retries
@@ -160,7 +161,8 @@ from current OurAirports data.
 If a route shows IATA codes rather than cities, ADSBdb did not return usable
 municipality names and the cities were not yet present in the RAM cache.
 
-If an aircraft shows no route line at all, ADSBdb either had no entry for the
-callsign or returned one the plausibility check rejected. Build with
-`LOG_LEVEL=debug` and look for `[route] ... rejected` to tell the two apart; a
-later `restored` line means the rejection healed.
+If an aircraft shows no route line at all, ADSBdb had no usable entry for the
+callsign. A dim route line means the position/track plausibility check considers
+the best available entry questionable. Build with `LOG_LEVEL=debug` and look
+for `[route] ... rejected`; a later `restored` line means the route returned to
+the brighter color.
