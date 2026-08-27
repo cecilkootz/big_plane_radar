@@ -1531,6 +1531,13 @@ static void drawDisplayDiagnostics() {
 }
 
 static void handleRoot() {
+    String fetchStatusSnapshot;
+    size_t aircraftCountSnapshot = 0;
+    lockState();
+    fetchStatusSnapshot = lastFetchText;
+    aircraftCountSnapshot = aircraftCount;
+    unlockState();
+
     double formLat = config.lat;
     double formLon = config.lon;
     bool browserLocationLoaded = false;
@@ -1695,6 +1702,11 @@ static void handleRoot() {
     body += F("<p><small>Current IP: ");
     body += WiFi.localIP().toString();
     body += F(" AP: 192.168.4.1 Host: plane-radar.local</small></p>");
+    body += F("<p><small>ADS-B: ");
+    body += htmlEscape(fetchStatusSnapshot);
+    body += F(" / aircraft: ");
+    body += String(aircraftCountSnapshot);
+    body += F("</small></p>");
     body += F("<script>function updateAirportMode(){const manual=document.getElementById('airport-mode').value==='1';document.getElementById('airport-auto').style.display=manual?'none':'block';document.getElementById('airport-manual').style.display=manual?'block':'none'}"
               "function useBrowserLocation(){const status=document.getElementById('location-status');"
               "if(window.isSecureContext&&navigator.geolocation){status.textContent='Locating...';navigator.geolocation.getCurrentPosition(function(p){document.getElementById('lat').value=p.coords.latitude.toFixed(6);document.getElementById('lon').value=p.coords.longitude.toFixed(6);status.textContent='Browser location loaded. Save to apply.'},function(e){status.textContent='Location unavailable: '+e.message},{enableHighAccuracy:true,timeout:15000,maximumAge:60000});return}"
@@ -2408,15 +2420,20 @@ static RouteLookupStatus lookupRouteForCallsign(
         return RouteLookupStatus::TransientFailure;
     }
 
+    String payload = http.getString();
+    http.end();
+    if (payload.isEmpty()) {
+        return RouteLookupStatus::TransientFailure;
+    }
+
     JsonDocument filter;
     RadarRoute::buildFlightRouteFilter(filter);
     JsonDocument doc;
     DeserializationError err = deserializeJson(
         doc,
-        http.getStream(),
+        payload,
         DeserializationOption::Filter(filter)
     );
-    http.end();
     if (err) {
         return RouteLookupStatus::TransientFailure;
     }
@@ -2833,6 +2850,15 @@ static bool fetchAdsb() {
         return false;
     }
 
+    String payload = http.getString();
+    http.end();
+    if (payload.isEmpty()) {
+        strlcpy(responseLine, "HTTP BODY / EMPTY OR INCOMPLETE", sizeof(responseLine));
+        setBootStageDetails(BOOT_DATA, endpointLine, centerLine, radiusLine, responseLine);
+        setLastFetchText("HTTP BODY ERROR");
+        return false;
+    }
+
     JsonDocument filter;
     const char *fields[] = {
         "lat", "lon", "track", "true_heading", "mag_heading", "dir",
@@ -2853,14 +2879,13 @@ static bool fetchAdsb() {
     JsonDocument doc;
     DeserializationError err = deserializeJson(
         doc,
-        http.getStream(),
+        payload,
         DeserializationOption::Filter(filter)
     );
-    http.end();
     if (err) {
         snprintf(responseLine, sizeof(responseLine), "JSON ERROR / %s", err.c_str());
         setBootStageDetails(BOOT_DATA, endpointLine, centerLine, radiusLine, responseLine);
-        setLastFetchText("JSON ERROR");
+        setLastFetchText("JSON " + String(err.c_str()));
         return false;
     }
 
